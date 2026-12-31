@@ -12,12 +12,12 @@
 PSP_MODULE_INFO("AriSoccer", 0, 1, 0);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER);
 
-#define WHITE 0xFFFFFFFF
-#define GRASS 0xFF2E8B22
-#define DARK  0xFF202020
-#define RED   0xFF2020E0
-#define BLUE  0xFFE06020
+#define WHITE  0xFFFFFFFF
+#define DARK   0xFF202020
+#define RED    0xFF2424E0
+#define BLUE   0xFFE06020
 #define YELLOW 0xFF00FFFF
+
 static int lenSel = 1, sel;
 static const int lengths[3] = {3, 5, 10};
 #define HALF (lengths[lenSel] * 1800)
@@ -37,8 +37,6 @@ static int en[22], stop, goalT, dul[16], dn;
 static float dux[16], duy[16];
 static int wide = 1;
 static volatile int snd, crowd; /* snd: 1 whistle, 2 thud, 3 clang */
-static unsigned int *vram;
-static int off;
 static const float homeX[11] = {25,80,80,80,80,150,150,150,150,215,215};
 static const float homeY[11] = {142,55,110,175,230,55,110,175,230,112,172};
 
@@ -79,7 +77,10 @@ static int audio_thread(SceSize args, void *argp) {
 
 static unsigned int offs;
 static int lost;
-static int added(void) { int m = (lost * 45 + HALF - 1) / HALF; return m < 1 ? 1 : m > 5 ? 5 : m; }
+static int added(void) {
+    int m = (lost * 45 + HALF - 1) / HALF;
+    return m < 1 ? 1 : m > 5 ? 5 : m;
+}
 
 static void kickoff(void) {
     offs = 0;
@@ -98,10 +99,10 @@ static void kickoff(void) {
     for (int i = 0; i < 22; i++) en[i] = 180;
 }
 
-static float dist(float x, float y, float a, float b) { return hypotf(a - x, b - y); }
+static float dist_f(float x, float y, float a, float b) { return hypotf(a - x, b - y); }
 
-static void move(int i, float tx, float ty, float speed) {
-    float d = dist(p[i].x, p[i].y, tx, ty);
+static void move_player(int i, float tx, float ty, float speed) {
+    float d = dist_f(p[i].x, p[i].y, tx, ty);
     if (d < 2 || p[i].stun || (dead && i == owner)) return;
     p[i].dx = (tx - p[i].x) / d;
     p[i].dy = (ty - p[i].y) / d;
@@ -109,7 +110,6 @@ static void move(int i, float tx, float ty, float speed) {
     p[i].y += p[i].dy * speed;
 }
 
-/* who is offside when this player plays the ball */
 static unsigned int offside(int from) {
     int team = from / 11;
     float a = 0, b = 0, ball = team ? 480 - bx : bx;
@@ -124,20 +124,28 @@ static unsigned int offside(int from) {
     return m;
 }
 
-static void kick(float tx, float ty, float power) {
-    float d = dist(bx, by, tx, ty) + 0.01f;
+/* Safe kick helper: never dereferences negative owner */
+static void kick_safe(int from, float tx, float ty, float power) {
+    if (from < 0 || from >= 22) return;
+    float d = dist_f(bx, by, tx, ty) + 0.01f;
     bvx = (tx - bx) / d * power;
     bvy = (ty - by) / d * power;
-    p[owner].wait = 20;
-    offs = dead ? 0 : offside(owner);
+    p[from].wait = 20;
+    offs = dead ? 0 : offside(from);
     air = bounces = 0; spin = 0; snd = 2;
     owner = -1;
+}
+
+static void kick(float tx, float ty, float power) {
+    kick_safe(owner, tx, ty, power);
 }
 
 static int nearest(int team, int skip) {
     int best = -1;
     for (int i = team * 11 + 1; i < team * 11 + 11; i++)
-        if (i != skip && !OFF(i) && (best < 0 || dist(p[i].x, p[i].y, bx, by) < dist(p[best].x, p[best].y, bx, by))) best = i;
+        if (i != skip && !OFF(i) &&
+            (best < 0 || dist_f(p[i].x, p[i].y, bx, by) < dist_f(p[best].x, p[best].y, bx, by)))
+            best = i;
     return best;
 }
 
@@ -154,9 +162,34 @@ static int mate(int from) {
     return best;
 }
 
+/* Safe pass wrapper that guards mate() returning -1 */
+static void pass_to_mate(int from, float lead, float power, int loft, int loft_frames, int is_user) {
+    if (from < 0 || from >= 22) return;
+    int m = mate(from);
+    float tx = bx + p[from].dx * 40.0f;
+    float ty = by + p[from].dy * 40.0f;
+    if (m >= 0) {
+        tx = p[m].x + (lead > 0 ? p[m].dx * lead : 0.0f);
+        ty = p[m].y + (lead > 0 ? p[m].dy * lead : 0.0f);
+    }
+    if (tx < 14) tx = 14;
+    if (tx > 466) tx = 466;
+    if (ty < 24) ty = 24;
+    if (ty > 261) ty = 261;
+    kick_safe(from, tx, ty, power);
+    if (loft) {
+        air = airT = loft_frames;
+        bounces = 2;
+        bvx = (tx - bx) / airT;
+        bvy = (ty - by) / airT;
+    }
+    if (is_user && m >= 0) { cur = m; chase = 1; }
+}
+
 static void restart(int team, float x, float y, int gk, const char *text) {
     bx = x; by = y;
     int t = gk ? team * 11 : nearest(team, -1);
+    if (t < 0) t = team * 11;
     owner = taker = t; last = team; dead = 1; msg = text; msgT = 120;
     deadT = hold = air = bounces = slide = chase = chg = 0; spin = bvx = bvy = 0;
     p[t].x = x; p[t].y = y; p[t].stun = p[t].wait = 0;
@@ -181,7 +214,9 @@ static void foul(int who, int victim, int booked) {
 
 static int nextPlayer(void) {
     int n = nearest(0, -1);
-    return n == cur ? nearest(0, cur) : n;
+    int alt = nearest(0, cur);
+    if (n == cur && alt >= 0) return alt;
+    return n >= 0 ? n : cur;
 }
 
 static void update(SceCtrlData *pad, unsigned int pressed) {
@@ -189,8 +224,12 @@ static void update(SceCtrlData *pad, unsigned int pressed) {
     if (stop) { stop--; return; }
     if (goalT) { if (!--goalT) kickoff(); return; }
     float ai = 1.0f + level * 0.25f;
-    if (OFF(cur)) cur = nearest(0, -1);
-    /* radial deadzone on the nub, normalised 8-way D-pad */
+    if (OFF(cur)) {
+        int n = nearest(0, -1);
+        cur = n >= 0 ? n : 0;
+    }
+
+    /* radial deadzone on analog nub, normalised 8-way D-pad */
     float ix = (pad->Lx - 128) / 127.0f, iy = (pad->Ly - 128) / 127.0f;
     float m0 = hypotf(ix, iy), mag = 0;
     if (m0 > 0.3f) {
@@ -215,14 +254,13 @@ static void update(SceCtrlData *pad, unsigned int pressed) {
         sp = 2.1f; en[cur]--;
     }
     if (owner >= 0) chase = 0;
-    /* X: a press only counts if it began while defending */
     if (!(pad->Buttons & PSP_CTRL_CROSS)) xheld = 0;
     else if ((pressed & PSP_CTRL_CROSS) && owner != cur) xheld = 1;
     else if (xheld) xheld++;
 
-    if (xheld > 9 && owner != cur) move(cur, bx, by, sp);
-    else if (mag > 0) move(cur, p[cur].x + ix * 10, p[cur].y + iy * 10, sp * (0.4f + 0.6f * mag));
-    else if (chase && owner < 0) move(cur, bx, by, sp);
+    if (xheld > 9 && owner != cur) move_player(cur, bx, by, sp);
+    else if (mag > 0) move_player(cur, p[cur].x + ix * 10, p[cur].y + iy * 10, sp * (0.4f + 0.6f * mag));
+    else if (chase && owner < 0) move_player(cur, bx, by, sp);
 
     if (slideCool) slideCool--;
     if (owner >= 11 && (pad->Buttons & PSP_CTRL_TRIANGLE) && !rushCool) {
@@ -233,38 +271,34 @@ static void update(SceCtrlData *pad, unsigned int pressed) {
     if (dead && owner == cur && mag > 0) { p[cur].dx = ix; p[cur].dy = iy; }
     if (owner != cur) chg = 0;
     if (owner == cur) {
-        int m = mate(cur);
         if (!chg) {
             chg = pressed & (PSP_CTRL_SQUARE | PSP_CTRL_CIRCLE | PSP_CTRL_TRIANGLE);
             pw = 0;
-            if (!chg && (pressed & PSP_CTRL_CROSS)) { kick(p[m].x, p[m].y, 5); cur = m; chase = 1; }
+            if (!chg && (pressed & PSP_CTRL_CROSS)) {
+                pass_to_mate(cur, 0.0f, 5.0f, 0, 0, 1);
+            }
         } else if (pad->Buttons & chg) {
             if (pw < 45) pw++;
         } else {
-            float f = pw / 45.0f, tx = p[m].x, ty = p[m].y;
+            float f = pw / 45.0f;
             if (pw < 7) { /* feint: wrong-foot close defenders */
                 for (int i = 12; i < 22; i++)
-                    if (dist(p[i].x, p[i].y, bx, by) < 24) p[i].stun = 18;
+                    if (dist_f(p[i].x, p[i].y, bx, by) < 24) p[i].stun = 18;
             } else if (chg & PSP_CTRL_SQUARE) {
                 kick(475, 142 + iy * 45 + rand() % 11 - 5, 4 + 4 * f);
                 spin = -iy * 0.07f;
             } else if (chg & PSP_CTRL_CIRCLE) {
-                tx += (f - 0.5f) * 90;
-                kick(tx, ty, 5);
-                air = airT = 30 + (int)(20 * f); bounces = 2;
-                bvx = (tx - bx) / airT; bvy = (ty - by) / airT;
-                cur = m; chase = 1;
+                pass_to_mate(cur, (f - 0.5f) * 90.0f, 5.0f, 1, 30 + (int)(20 * f), 1);
             } else {
-                tx += 20 + 80 * f;
-                kick(tx > 460 ? 460 : tx, ty, 4 + 3 * f);
-                cur = m; chase = 1; runT = 90;
+                pass_to_mate(cur, 20.0f + 80.0f * f, 4.0f + 3.0f * f, 0, 0, 1);
+                runT = 90;
             }
             chg = 0;
         }
     } else {
         if (pressed & PSP_CTRL_CROSS) {
             /* double tap: push / shirt pull */
-            if (!dead && tap && owner >= 11 && owner % 11 && dist(p[cur].x, p[cur].y, p[owner].x, p[owner].y) < 18) {
+            if (!dead && tap && owner >= 11 && owner % 11 && dist_f(p[cur].x, p[cur].y, p[owner].x, p[owner].y) < 18) {
                 p[owner].stun = 20;
                 if (rand() % 3 == 0) foul(cur, owner, rand() % 3 == 0);
                 else if (rand() % 3) {
@@ -273,16 +307,16 @@ static void update(SceCtrlData *pad, unsigned int pressed) {
                     owner = -1;
                 }
             }
-            tap = 14; /* about 230 ms */
+            tap = 14; /* ~230 ms */
         }
         if ((pressed & PSP_CTRL_CIRCLE) && !slide && !slideCool && !p[cur].stun && !dead) { slider = cur; slide = 18; }
     }
     if (tap) tap--;
     if (runT) runT--;
     if (dead && owner != taker) dead = 0;
-    if (dead && owner >= 11 && owner % 11 && ++deadT > 60) {
+    if (dead && owner >= 11 && owner < 22 && (owner % 11) && ++deadT > 60) {
         if (bx < 80 && by > 70 && by < 214) kick(5, 118 + rand() % 48, 7);
-        else { int m = mate(owner); kick(p[m].x, p[m].y, 5); }
+        else pass_to_mate(owner, 0.0f, 5.0f, 0, 0, 0);
     }
     for (int i = 0; i < 22; i++) if (en[i] < 180 && (clock_ & 1)) en[i]++;
     for (int i = 0; i < 16; i++) if (dul[i]) dul[i]--;
@@ -292,9 +326,9 @@ static void update(SceCtrlData *pad, unsigned int pressed) {
         Player *s = &p[slider];
         s->x += s->dx * 3; s->y += s->dy * 3;
         if (slide % 3 == 0) { dux[dn] = s->x - s->dx * 6; duy[dn] = s->y + 3; dul[dn] = 20; dn = (dn + 1) % 16; }
-        if (owner >= 11 && owner % 11 && dist(s->x, s->y, p[owner].x, p[owner].y) < 11 &&
-            dist(s->x, s->y, bx, by) >= 9) { foul(slider, owner, 1); return; }
-        if (!air && (owner < 0 || (owner >= 11 && owner % 11)) && dist(s->x, s->y, bx, by) < 11) {
+        if (owner >= 11 && owner % 11 && dist_f(s->x, s->y, p[owner].x, p[owner].y) < 11 &&
+            dist_f(s->x, s->y, bx, by) >= 9) { foul(slider, owner, 1); return; }
+        if (!air && (owner < 0 || (owner >= 11 && owner % 11)) && dist_f(s->x, s->y, bx, by) < 11) {
             if (owner >= 0) { p[owner].stun = 30; p[owner].wait = 40; }
             owner = -1;
             bvx = s->dx * 3.5f; bvy = s->dy * 3.5f;
@@ -309,32 +343,31 @@ static void update(SceCtrlData *pad, unsigned int pressed) {
         if (p[i].stun) p[i].stun--;
         if (k == 0) {
             float ty = by < 115 ? 115 : by > 169 ? 169 : by;
-            if (!team && rush) move(i, bx, by, 2.0f);
-            else move(i, team ? 455 : 25, ty, team ? ai : 1.4f);
+            if (!team && rush) move_player(i, bx, by, 2.0f);
+            else move_player(i, team ? 455 : 25, ty, team ? ai : 1.4f);
         } else if (i != cur) {
             float s = team ? ai : 1.25f;
             if (team && i == owner && !dead) {
-                move(i, 10, 142, s);
+                move_player(i, 10, 142, s);
                 if (p[i].x < 140 && rand() % 20 == 0) kick(5, 120 + rand() % 45, 6);
-                else if (dist(p[i].x, p[i].y, p[cur].x, p[cur].y) < 22 && rand() % 30 == 0) {
-                    int m = mate(i);
-                    kick(p[m].x, p[m].y, 5);
+                else if (dist_f(p[i].x, p[i].y, p[cur].x, p[cur].y) < 22 && rand() % 30 == 0) {
+                    pass_to_mate(i, 0.0f, 5.0f, 0, 0, 0);
                 }
             } else if (i == nearest(team, -1) && (owner < 0 || (team && owner < 11))) {
-                move(i, bx, by, s);
+                move_player(i, bx, by, s);
             } else if (!team && owner >= 11 && (pad->Buttons & PSP_CTRL_SQUARE) && i == nearest(0, cur) && en[i]) {
                 en[i]--;
-                if (dist(p[i].x, p[i].y, bx, by) > 35) /* cut the angle to goal */
-                    move(i, bx - (bx - 10) * 0.15f, by + (142 - by) * 0.15f, 1.9f);
-                else move(i, bx, by, 1.8f);
+                if (dist_f(p[i].x, p[i].y, bx, by) > 35)
+                    move_player(i, bx - (bx - 10) * 0.15f, by + (142 - by) * 0.15f, 1.9f);
+                else move_player(i, bx, by, 1.8f);
             } else if (!team && runT) {
-                move(i, k > 8 ? p[i].x + 80 : bx + 40, p[i].y, 1.7f);
+                move_player(i, k > 8 ? p[i].x + 80 : bx + 40, p[i].y, 1.7f);
             } else {
                 float hx = team ? 480 - homeX[k] : homeX[k];
-                move(i, hx + (bx - 240) * 0.5f, homeY[k] + (by - 142) * 0.25f, s);
+                move_player(i, hx + (bx - 240) * 0.5f, homeY[k] + (by - 142) * 0.25f, s);
             }
         }
-        if (dead && k && team != owner / 11 && dist(p[i].x, p[i].y, bx, by) < 35)
+        if (dead && k && team != owner / 11 && dist_f(p[i].x, p[i].y, bx, by) < 35)
             p[i].x = bx < 240 ? bx + 40 : bx - 40;
         if (p[i].x < 14) p[i].x = 14;
         if (p[i].x > 466) p[i].x = 466;
@@ -343,10 +376,11 @@ static void update(SceCtrlData *pad, unsigned int pressed) {
     }
 
     for (int i = 0; i < 22; i++) {
-        if (dead || OFF(i) || i == owner || p[i].wait || p[i].stun || air > 6 || (slide && i == slider) || dist(p[i].x, p[i].y, bx, by) > (i % 11 ? 8 : 11)) continue;
+        if (dead || OFF(i) || i == owner || p[i].wait || p[i].stun || air > 6 || (slide && i == slider) ||
+            dist_f(p[i].x, p[i].y, bx, by) > (i % 11 ? 8 : 11)) continue;
         if (owner >= 0 && (owner / 11 == i / 11 || owner % 11 == 0 || rand() % 15)) continue;
         if (owner >= 0 && owner < 11 && i >= 11 && rand() % 12 == 0) { foul(i, owner, rand() % 3 == 0); return; }
-        if (owner < 0 && i == cur && sp > 2 && hypotf(bvx, bvy) > 2) { /* heavy first touch */
+        if (owner < 0 && i == cur && sp > 2 && hypotf(bvx, bvy) > 2) {
             bvx = p[i].dx * 3.2f; bvy = p[i].dy * 3.2f; p[i].wait = 12; continue;
         }
         if (offs >> i & 1) { restart(!(i / 11), p[i].x, p[i].y, 0, "OFFSIDE"); offs = 0; return; }
@@ -360,22 +394,21 @@ static void update(SceCtrlData *pad, unsigned int pressed) {
         by = p[owner].y + p[owner].dy * 7;
         bvx = bvy = 0;
         if (owner % 11 == 0 && ++hold > 45) {
-            int m = mate(owner);
-            kick(p[m].x, p[m].y, 6);
+            pass_to_mate(owner, 0.0f, 6.0f, 0, 0, 0);
         }
     } else {
         bx += bvx; by += bvy;
         bvy += spin; spin *= 0.97f;
         if (air) {
             if (!--air && bounces) { bounces--; air = airT = bounces ? 16 : 10; bvx *= 0.7f; bvy *= 0.7f; }
+        } else {
+            bvx *= 0.98f; bvy *= 0.98f;
         }
-        else { bvx *= 0.98f; bvy *= 0.98f; }
     }
 
     if (msgT) msgT--;
     if (dead) return;
     if (owner >= 0) last = owner / 11;
-    /* posts, and the bar for high balls */
     if (owner < 0 && (bx + bvx < 11 || bx + bvx > 469) &&
         (fabsf(by - 112) < 4 || fabsf(by - 172) < 4 || (air > 8 && by > 112 && by < 172))) {
         bvx = -bvx * 0.7f; air = bounces = 0; stop = 6; snd = 3; crowd = 100;
@@ -392,25 +425,26 @@ static void update(SceCtrlData *pad, unsigned int pressed) {
 }
 
 static void item(int i, int y, const char *t) {
-    ui_rect(150, y - 4, 180, 18, i == sel ? 0xE000C0F0 : 0xC0202020);
+    ui_rect(150, y - 4, 180, 18, i == sel ? 0xE000C0F0 : 0xC0181C22);
     ui_text(162, y, 2, i == sel ? 0xFF000000 : WHITE, t);
 }
 
 static const char *names[22] = {
     "OMAR","DILO","REBAZ","SAM","LEO","NOAH","ARAM","ZANA","MAX","KAZ","RUDY",
-    "JON","PEDRO","IVAN","LUCA","HUGO","ERIK","MARCO","ADAM","NILS","TEO","BRUNO"};
+    "JON","PEDRO","IVAN","LUCA","HUGO","ERIK","MARCO","ADAM","NILS","TEO","BRUNO"
+};
 
-/* name tag over a player, kept on screen */
+/* Name tag over player, safely clipped below top scoreboard */
 static void label(int i) {
     int sx, sy;
     char t[20];
-    if (OFF(i) || !render_project(p[i].x, p[i].y, 4.3f, &sx, &sy)) return;
+    if (i < 0 || i >= 22 || OFF(i) || !render_project(p[i].x, p[i].y, 4.1f, &sx, &sy)) return;
     snprintf(t, sizeof t, "%d %s", i % 11 + 1, names[i]);
-    int w = strlen(t) * 8, x = sx - w / 2, y = sy - 10;
-    x = x < 2 ? 2 : x > 478 - w ? 478 - w : x;
-    y = y < 28 ? 28 : y > 196 ? 196 : y;
-    ui_rect(x - 2, y - 2, w + 3, 14, 0xA0000000);
-    ui_text(x, y, 2, i < 11 ? WHITE : YELLOW, t);
+    int w = (int)strlen(t) * 8, x = sx - w / 2, y = sy - 10;
+    x = x < 4 ? 4 : x > 476 - w ? 476 - w : x;
+    y = y < 32 ? 32 : y > 192 ? 192 : y;
+    ui_rect(x - 2, y - 2, w + 4, 13, 0xA810141A);
+    ui_text(x, y, 2, i < 11 ? YELLOW : WHITE, t);
 }
 
 static void draw(int state) {
@@ -418,15 +452,15 @@ static void draw(int state) {
     for (int i = 0; i < 22; i++) {
         RPlayer *r = &sc.p[i];
         r->x = p[i].x; r->y = p[i].y; r->dx = p[i].dx; r->dy = p[i].dy;
-        r->team = i / 11; r->keeper = i % 11 == 0; r->off = OFF(i);
+        r->team = i / 11; r->keeper = (i % 11 == 0); r->off = OFF(i);
         r->down = p[i].stun || (slide && i == slider);
-        r->dive = i % 11 == 0 && owner < 0 && fabsf(bvx) > 3 && dist(p[i].x, p[i].y, bx, by) < 40;
+        r->dive = (i % 11 == 0) && owner < 0 && fabsf(bvx) > 3 && dist_f(p[i].x, p[i].y, bx, by) < 40;
         r->kick = p[i].wait > 10 && p[i].wait <= 20;
     }
     for (int i = 0; i < 16; i++) { sc.dust[i][0] = dux[i]; sc.dust[i][1] = duy[i]; sc.dlife[i] = dul[i]; }
     sc.bx = bx; sc.by = by; sc.bz = air ? air * (airT - air) * 2.4f / airT : 0;
     sc.cur = cur; sc.next = owner < 0 || owner >= 11 ? nextPlayer() : -1;
-    sc.wide = wide; sc.menu = state == 0;
+    sc.wide = wide; sc.menu = (state == 0);
     render_scene(&sc);
 
     char t[48];
@@ -434,29 +468,58 @@ static void draw(int state) {
         int secs = (half * HALF + (clock_ < HALF ? clock_ : HALF)) * 2700 / HALF;
         label(cur);
         if (owner >= 0 && owner != cur) label(owner);
+
+        /* Broadcast Scoreboard Pill */
+        ui_rect(10, 6, 128, 18, 0xE014181F);
+        ui_rect(10, 6, 30, 18, 0xF02020D0);
+        ui_rect(108, 6, 30, 18, 0xF0A05018);
+        ui_text(13, 10, 2, WHITE, "RED");
+        snprintf(t, sizeof t, "%d - %d", score[0], score[1]);
+        ui_text(50, 10, 2, WHITE, t);
+        ui_text(111, 10, 2, WHITE, "BLU");
+
+        ui_rect(140, 6, 62, 18, 0xE014181F);
+        snprintf(t, sizeof t, "%02d:%02d", secs / 60, secs % 60);
+        ui_text(146, 10, 2, WHITE, t);
+        ui_rect(203, 6, 22, 18, 0xE0262C36);
+        snprintf(t, sizeof t, "%dH", half + 1);
+        ui_text(207, 10, 2, YELLOW, t);
+
         if (clock_ >= HALF) {
             snprintf(t, sizeof t, "+%d", added());
-            ui_rect(224, 6, 26, 18, 0xE00000C0); ui_text(228, 10, 2, WHITE, t);
+            ui_rect(226, 6, 24, 18, 0xE81C6E3A);
+            ui_text(229, 10, 2, WHITE, t);
         }
-        ui_rect(8, 6, 214, 18, 0xD0202020);
-        ui_rect(8, 6, 4, 18, RED); ui_rect(128, 6, 4, 18, BLUE);
-        snprintf(t, sizeof t, "RED %d - %d BLU", score[0], score[1]);
-        ui_text(16, 10, 2, WHITE, t);
-        snprintf(t, sizeof t, "%02d:%02d %dH", secs / 60, secs % 60, half + 1);
-        ui_text(142, 10, 2, YELLOW, t);
 
-        ui_rect(190, 214, 100, 54, 0x90103010);
-        ui_rect(240, 214, 1, 54, 0x90FFFFFF);
+        /* Translucent Radar Minimap */
+        ui_rect(190, 214, 100, 52, 0x88101810);
+        ui_rect(190, 214, 100, 1, 0x90FFFFFF);
+        ui_rect(190, 265, 100, 1, 0x90FFFFFF);
+        ui_rect(190, 214, 1, 52, 0x90FFFFFF);
+        ui_rect(289, 214, 1, 52, 0x90FFFFFF);
+        ui_rect(240, 214, 1, 52, 0x80FFFFFF);
         for (int i = 0; i < 22; i++)
-            if (!OFF(i)) ui_rect(191 + p[i].x / 5, 213 + p[i].y / 5, 3, 3, i == cur ? YELLOW : i < 11 ? RED : BLUE);
-        ui_rect(191 + bx / 5, 213 + by / 5, 3, 3, WHITE);
+            if (!OFF(i))
+                ui_rect(190 + (int)(p[i].x / 5), 213 + (int)(p[i].y / 5.4f), 3, 3,
+                        i == cur ? YELLOW : i < 11 ? RED : BLUE);
+        ui_rect(190 + (int)(bx / 5), 213 + (int)(by / 5.4f), 3, 3, WHITE);
 
-        snprintf(t, sizeof t, "RED %d %s", cur % 11 + 1, names[cur]);
-        ui_text(12, 238, 2, WHITE, t);
-        ui_rect(12, 252, 92, 6, 0xC0202020);
-        ui_rect(13, 253, en[cur] / 2, 4, en[cur] > 60 ? WHITE : RED);
-        if (chg) { ui_rect(12, 260, 92, 8, 0xC0202020); ui_rect(13, 261, pw * 2, 6, YELLOW); }
-        if (msgT) ui_text(240 - strlen(msg) * 6, 40, 3, YELLOW, msg);
+        /* Bottom-Left Player Badge, Stamina & Power Bar */
+        ui_rect(10, 232, 108, 36, 0xC012161C);
+        snprintf(t, sizeof t, "%d %s", cur % 11 + 1, names[cur]);
+        ui_text(15, 237, 2, WHITE, t);
+        ui_rect(15, 251, 96, 5, 0xC0202630);
+        ui_rect(16, 252, en[cur] * 94 / 180, 3, en[cur] > 60 ? 0xFF40D860 : RED);
+        if (chg) {
+            ui_rect(15, 258, 96, 7, 0xC0202630);
+            ui_rect(16, 259, pw * 94 / 45, 5, pw > 30 ? 0xFF30A0FF : YELLOW);
+        }
+
+        if (msgT) {
+            int mw = (int)strlen(msg) * 12;
+            ui_rect(240 - mw / 2 - 6, 36, mw + 12, 24, 0xC810141C);
+            ui_text(240 - mw / 2, 41, 3, YELLOW, msg);
+        }
     } else {
         ui_text(142, 30, 5, WHITE, "ARI SOCCER");
         item(0, 90, "KICK OFF");
@@ -467,15 +530,22 @@ static void draw(int state) {
     }
     if (state == 2) {
         ui_text(180, 70, 3, WHITE, half == 1 && !clock_ ? "HALF TIME" : " PAUSED");
-        item(0, 100, "RESUME"); item(1, 124, "RESTART"); item(2, 148, "QUIT TO MENU");
+        item(0, 100, "RESUME");
+        item(1, 124, "RESTART");
+        item(2, 148, "QUIT TO MENU");
     }
     if (state == 3) ui_text(130, 80, 4, WHITE, "FULL TIME - X");
     if (legend) {
         static const char *rows[] = {
-            "X: PASS / HOLD TO PRESS / X2 PUSH", "SQUARE: SHOOT / 2ND MAN PRESS",
-            "CIRCLE: LOFTED PASS / SLIDE", "TRIANGLE: THROUGH / KEEPER RUSH",
-            "L: SWITCH PLAYER   R: SPRINT", "", "PRESS X TO CLOSE"};
-        ui_rect(20, 50, 440, 170, 0xF0202020);
+            "X: PASS / HOLD TO PRESS / X2 PUSH",
+            "SQUARE: SHOOT / 2ND MAN PRESS",
+            "CIRCLE: LOFTED PASS / SLIDE",
+            "TRIANGLE: THROUGH / KEEPER RUSH",
+            "L: SWITCH PLAYER   R: SPRINT",
+            "",
+            "PRESS X TO CLOSE"
+        };
+        ui_rect(20, 50, 440, 170, 0xF0181C22);
         for (int i = 0; i < 7; i++) ui_text(36, 64 + i * 22, 2, i < 6 ? WHITE : YELLOW, rows[i]);
     }
     render_flip();
@@ -493,7 +563,7 @@ int main(void) {
     th = sceKernelCreateThread("snd", audio_thread, 0x12, 0x4000, PSP_THREAD_ATTR_USER, 0);
     if (th >= 0) sceKernelStartThread(th, 0, 0);
     render_init();
-    kickoff(); /* formation behind the menu */
+    kickoff();
     sceCtrlSetSamplingMode(PSP_CTRL_MODE_ANALOG);
 
     SceCtrlData pad;
@@ -504,43 +574,43 @@ int main(void) {
         unsigned int now = sceKernelGetSystemTimeLow();
         acc += now - prev; prev = now;
         if (acc > 66668) acc = 66668;
-        while (acc >= 16667) { /* fixed 60 Hz steps */
-        acc -= 16667;
-        sceCtrlPeekBufferPositive(&pad, 1);
-        unsigned int pressed = pad.Buttons & ~old;
-        old = pad.Buttons;
+        while (acc >= 16667) {
+            acc -= 16667;
+            sceCtrlPeekBufferPositive(&pad, 1);
+            unsigned int pressed = pad.Buttons & ~old;
+            old = pad.Buttons;
 
-        if (legend) {
-            if (pressed & (PSP_CTRL_SELECT | PSP_CTRL_CROSS | PSP_CTRL_CIRCLE | PSP_CTRL_START)) legend = 0;
-        } else if (pressed & PSP_CTRL_SELECT) {
-            legend = 1;
-        } else if (state == 1) {
-            if (pressed & PSP_CTRL_START) { state = 2; sel = 0; }
-            else {
-                update(&pad, pressed);
-                if (++clock_ >= HALF + added() * HALF / 45) {
-                    sel = 0;
-                    if (half == 0) { half = 1; clock_ = lost = 0; kickoff(); state = 2; }
-                    else { state = 3; snd = 1; }
+            if (legend) {
+                if (pressed & (PSP_CTRL_SELECT | PSP_CTRL_CROSS | PSP_CTRL_CIRCLE | PSP_CTRL_START)) legend = 0;
+            } else if (pressed & PSP_CTRL_SELECT) {
+                legend = 1;
+            } else if (state == 1) {
+                if (pressed & PSP_CTRL_START) { state = 2; sel = 0; }
+                else {
+                    update(&pad, pressed);
+                    if (++clock_ >= HALF + added() * HALF / 45) {
+                        sel = 0;
+                        if (half == 0) { half = 1; clock_ = lost = 0; kickoff(); state = 2; }
+                        else { state = 3; snd = 1; }
+                    }
                 }
+            } else {
+                int n = state == 0 ? 4 : 3, ok = !!(pressed & (PSP_CTRL_CROSS | PSP_CTRL_START));
+                int turn = !!(pressed & PSP_CTRL_RIGHT) - !!(pressed & PSP_CTRL_LEFT);
+                if (pressed & PSP_CTRL_UP) sel = (sel + n - 1) % n;
+                if (pressed & PSP_CTRL_DOWN) sel = (sel + 1) % n;
+                if (state == 0) {
+                    if (sel == 2) lenSel = (lenSel + turn + ok + 3) % 3;
+                    else if (sel == 3) wide = (wide + turn + ok + 3) % 3;
+                    else if (ok && sel == 1) legend = 1;
+                    else if (ok) { new_match(); state = 1; }
+                } else if (state == 2 && ok) {
+                    if (sel == 1) new_match();
+                    state = sel == 2 ? 0 : 1;
+                    if (sel == 2) kickoff();
+                    sel = 0;
+                } else if (state == 3 && ok) { kickoff(); state = 0; sel = 0; }
             }
-        } else {
-            int n = state == 0 ? 4 : 3, ok = !!(pressed & (PSP_CTRL_CROSS | PSP_CTRL_START));
-            int turn = !!(pressed & PSP_CTRL_RIGHT) - !!(pressed & PSP_CTRL_LEFT);
-            if (pressed & PSP_CTRL_UP) sel = (sel + n - 1) % n;
-            if (pressed & PSP_CTRL_DOWN) sel = (sel + 1) % n;
-            if (state == 0) {
-                if (sel == 2) lenSel = (lenSel + turn + ok + 3) % 3;
-                else if (sel == 3) wide = (wide + turn + ok + 3) % 3;
-                else if (ok && sel == 1) legend = 1;
-                else if (ok) { new_match(); state = 1; }
-            } else if (state == 2 && ok) {
-                if (sel == 1) new_match();
-                state = sel == 2 ? 0 : 1;
-                if (sel == 2) kickoff();
-                sel = 0;
-            } else if (state == 3 && ok) { kickoff(); state = 0; sel = 0; }
-        }
         }
         if (state != 1 || legend) crowd = 0;
         draw(state);
