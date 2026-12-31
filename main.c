@@ -3,6 +3,7 @@
 #include <pspctrl.h>
 #include <pspdebug.h>
 #include <pspaudio.h>
+#include "render.h"
 #include <math.h>
 #include <stdlib.h>
 
@@ -29,7 +30,8 @@ static float spin;
 static const char *msg = "";
 #define OFF(i) (card[i] > 1)
 static int en[10], stop, goalT, dul[16], dn;
-static float dux[16], duy[16], camx = 240, camy = 145, zoom = 1;
+static float dux[16], duy[16];
+static int wide = 1;
 static volatile int snd, crowd; /* snd: 1 whistle, 2 thud, 3 clang */
 static unsigned int *vram;
 static int off;
@@ -53,14 +55,6 @@ static void rect(int x, int y, int w, int h, unsigned int c) {
         unsigned int *q = vram + j * 512 + x;
         for (int i = x; i < x1; i++) *q++ = c;
     }
-}
-
-/* draw in pitch coordinates, through the camera */
-static void wr(float x, float y, float w, float h, unsigned int c) {
-    int x0 = (x - camx) * zoom + 240, y0 = (y - camy) * zoom + 145;
-    int x1 = (x + w - camx) * zoom + 240, y1 = (y + h - camy) * zoom + 145;
-    if (y0 < 18) y0 = 18;
-    if (x1 > x0 && y1 > y0) rect(x0, y0, x1 - x0, y1 - y0, c);
 }
 
 static int audio_thread(SceSize args, void *argp) {
@@ -382,48 +376,23 @@ static void update(SceCtrlData *pad, unsigned int pressed) {
 }
 
 static void draw(int state) {
+    static Scene sc;
+    for (int i = 0; i < 10; i++) {
+        RPlayer *r = &sc.p[i];
+        r->x = p[i].x; r->y = p[i].y; r->dx = p[i].dx; r->dy = p[i].dy;
+        r->team = i / 5; r->keeper = i % 5 == 0; r->off = OFF(i);
+        r->down = p[i].stun || (slide && i == slider);
+        r->dive = i % 5 == 0 && owner < 0 && fabsf(bvx) > 3 && dist(p[i].x, p[i].y, bx, by) < 40;
+        r->kick = p[i].wait > 10 && p[i].wait <= 20;
+    }
+    for (int i = 0; i < 16; i++) { sc.dust[i][0] = dux[i]; sc.dust[i][1] = duy[i]; sc.dlife[i] = dul[i]; }
+    sc.bx = bx; sc.by = by; sc.bz = air ? air * (airT - air) * 2.4f / airT : 0;
+    sc.cur = cur; sc.next = owner < 0 || owner >= 5 ? nextPlayer() : -1; sc.wide = wide;
+    render_scene(&sc);
     vram = (unsigned int *)(0x44000000 + off);
     pspDebugScreenSetOffset(off);
-    rect(0, 0, 480, 272, state ? GRASS : DARK);
+    if (!state) rect(0, 0, 480, 272, DARK);
     if (state) {
-        /* frame the ball, the current player and the two closest opponents */
-        float x0 = bx, x1 = bx, y0 = by, y1 = by;
-        int a = nearest(1, -1), list[3] = {cur, a, nearest(1, a)};
-        for (int i = 0; i < 3; i++) {
-            Player *q = &p[list[i]];
-            if (dist(q->x, q->y, bx, by) > 170) continue;
-            x0 = fminf(x0, q->x); x1 = fmaxf(x1, q->x);
-            y0 = fminf(y0, q->y); y1 = fmaxf(y1, q->y);
-        }
-        float z = fminf(300 / (x1 - x0 + 1), 160 / (y1 - y0 + 1));
-        zoom += (fminf(1.5f, fmaxf(1, z)) - zoom) * 0.04f;
-        camx += ((x0 + x1) / 2 - camx) * 0.08f;
-        camy += ((y0 + y1) / 2 - camy) * 0.08f;
-        camx = fminf(480 - 240 / zoom, fmaxf(240 / zoom, camx));
-        camy = fminf(272 - 127 / zoom, fmaxf(18 + 127 / zoom, camy));
-
-        wr(10, 20, 460, 2, WHITE); wr(10, 263, 460, 2, WHITE);
-        wr(10, 20, 2, 245, WHITE); wr(468, 20, 2, 245, WHITE);
-        wr(239, 20, 2, 245, WHITE);
-        wr(0, 112, 10, 60, WHITE); wr(470, 112, 10, 60, WHITE);
-        for (int i = 0; i < 16; i++)
-            if (dul[i]) wr(dux[i], duy[i], 3, 3, 0xFF80B0C8);
-        if (owner < 0 || owner >= 5) {
-            int n = nextPlayer();
-            wr(p[n].x - 5, p[n].y - 11, 11, 2, 0xFFFFFF00);
-        }
-        for (int i = 0; i < 10; i++) {
-            if (OFF(i)) continue;
-            if (i == cur) wr(p[i].x - 2, p[i].y - 11, 5, 4, YELLOW);
-            wr(p[i].x - (p[i].stun ? 8 : 5), p[i].y - (p[i].stun ? 2 : 5), p[i].stun ? 17 : 11, p[i].stun ? 5 : 11,
-               i % 5 == 0 ? YELLOW : i < 5 ? RED : BLUE);
-            if (card[i] == 1) wr(p[i].x + 5, p[i].y - 8, 3, 4, YELLOW);
-            if (i < 5) wr(p[i].x - 6, p[i].y + 7, en[i] / 15, 2, en[i] > 60 ? WHITE : RED);
-        }
-        if (chg) wr(p[cur].x - 11, p[cur].y + 10, pw / 2, 3, YELLOW);
-        wr(bx - 2, by - 2, 5, 5, air ? DARK : WHITE);
-        if (air) wr(bx - 2, by - 2 - (int)(air * (airT - air) * 2.4f / airT), 5, 5, WHITE);
-
         rect(0, 0, 480, 18, DARK);
         pspDebugScreenSetXY(1, 1);
         pspDebugScreenPrintf("O%c T%c", slideCool ? '-' : '+', rushCool ? '-' : '+');
@@ -434,6 +403,8 @@ static void draw(int state) {
         if (msgT) { pspDebugScreenSetXY(23, 4); pspDebugScreenPrintf("%s", msg); }
         if (state == 2 && half == 1 && !clock_) { pspDebugScreenSetXY(25, 6); pspDebugScreenPrintf("HALF TIME"); }
 
+        rect(12, 260, 94, 8, DARK); rect(14, 262, en[cur] / 2, 4, en[cur] > 60 ? WHITE : RED);
+        if (chg) { rect(12, 246, 94, 10, DARK); rect(14, 248, pw * 2, 6, YELLOW); }
         rect(192, 217, 96, 55, DARK); /* radar */
         for (int i = 0; i < 10; i++)
             if (!OFF(i)) rect(191 + p[i].x / 5, 215 + p[i].y / 5, 3, 3, i == cur ? YELLOW : i < 5 ? RED : BLUE);
@@ -459,7 +430,7 @@ static void draw(int state) {
             "Triangle  Through pass    Hold: keeper rush",
             "L         -               Switch (cyan mark)",
             "R         Sprint          Sprint",
-            "SELECT to close"};
+            "SELECT to close. Paused: Triangle = camera"};
         rect(20, 40, 440, 180, DARK);
         for (int i = 0; i < 8; i++) {
             pspDebugScreenSetXY(5, 7 + i * 2 + (i == 7));
@@ -475,6 +446,7 @@ int main(void) {
     if (th >= 0) sceKernelStartThread(th, 0, 0);
     pspDebugScreenInit();
     pspDebugScreenSetBackColor(DARK);
+    render_init();
     sceCtrlSetSamplingMode(PSP_CTRL_MODE_ANALOG);
 
     SceCtrlData pad;
@@ -492,6 +464,8 @@ int main(void) {
         old = pad.Buttons;
 
         if (pressed & PSP_CTRL_SELECT) legend = !legend;
+
+        if (state == 2 && (pressed & PSP_CTRL_TRIANGLE)) wide = !wide;
 
         if (legend) {
             /* game is frozen while the button map is open */
@@ -518,9 +492,7 @@ int main(void) {
         if (state != 1 || legend) crowd = 0;
         draw(state);
         sceDisplayWaitVblankStart();
-        sceDisplaySetFrameBuf((void *)(0x04000000 + off), 512,
-            PSP_DISPLAY_PIXEL_FORMAT_8888, PSP_DISPLAY_SETBUF_NEXTFRAME);
-        off = off ? 0 : 0x88000;
+        off = render_flip();
     }
     return 0;
 }
